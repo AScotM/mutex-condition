@@ -10,43 +10,68 @@ import (
 )
 
 type Metrics struct {
-	Requests  int64
-	Errors    int64
-	BytesSent int64
+	requests  int64
+	errors    int64
+	bytesSent int64
 }
 
 func (m *Metrics) AddRequest(bytes int64, failed bool) {
-	atomic.AddInt64(&m.Requests, 1)
-	atomic.AddInt64(&m.BytesSent, bytes)
+	atomic.AddInt64(&m.requests, 1)
+	atomic.AddInt64(&m.bytesSent, bytes)
 	if failed {
-		atomic.AddInt64(&m.Errors, 1)
+		atomic.AddInt64(&m.errors, 1)
 	}
 }
 
 func (m *Metrics) Snapshot() (int64, int64, int64) {
-	return atomic.LoadInt64(&m.Requests), atomic.LoadInt64(&m.Errors), atomic.LoadInt64(&m.BytesSent)
+	return atomic.LoadInt64(&m.requests), atomic.LoadInt64(&m.errors), atomic.LoadInt64(&m.bytesSent)
 }
 
 type Logger struct {
 	mu       sync.Mutex
 	Messages []string
+	MaxSize  int
+}
+
+func NewLogger(maxSize int) *Logger {
+	return &Logger{
+		Messages: make([]string, 0, maxSize),
+		MaxSize:  maxSize,
+	}
 }
 
 func (l *Logger) Log(msg string) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	if len(l.Messages) >= l.MaxSize {
+		l.Messages = l.Messages[1:]
+	}
 	l.Messages = append(l.Messages, msg)
 }
 
-func (l *Logger) Count() int {
+func (l *Logger) Count() int64 {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	return len(l.Messages)
+	return int64(len(l.Messages))
+}
+
+func (l *Logger) Snapshot() ([]string, int64) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	messages := make([]string, len(l.Messages))
+	copy(messages, l.Messages)
+	return messages, int64(len(messages))
 }
 
 type UserDB struct {
 	mu    sync.Mutex
 	Users map[int]string
+}
+
+func NewUserDB() *UserDB {
+	return &UserDB{
+		Users: make(map[int]string),
+	}
 }
 
 func (db *UserDB) Add(id int, name string) {
@@ -55,10 +80,20 @@ func (db *UserDB) Add(id int, name string) {
 	db.Users[id] = name
 }
 
-func (db *UserDB) Count() int {
+func (db *UserDB) Count() int64 {
 	db.mu.Lock()
 	defer db.mu.Unlock()
-	return len(db.Users)
+	return int64(len(db.Users))
+}
+
+func (db *UserDB) Snapshot() (map[int]string, int64) {
+	db.mu.Lock()
+	defer db.mu.Unlock()
+	users := make(map[int]string, len(db.Users))
+	for k, v := range db.Users {
+		users[k] = v
+	}
+	return users, int64(len(users))
 }
 
 type Server struct {
@@ -71,8 +106,8 @@ type ServerSnapshot struct {
 	Requests  int64
 	Errors    int64
 	BytesSent int64
-	LogCount  int
-	UserCount int
+	LogCount  int64
+	UserCount int64
 }
 
 func (s *Server) Snapshot() ServerSnapshot {
@@ -86,23 +121,36 @@ func (s *Server) Snapshot() ServerSnapshot {
 	}
 }
 
-func worker(id int, srv *Server, wg *sync.WaitGroup) {
+func worker(id int, srv *Server, wg *sync.WaitGroup, ctx context.Context) {
 	defer wg.Done()
 
+	localRand := rand.New(rand.NewSource(time.Now().UnixNano() + int64(id)))
+
 	for i := 0; i < 1000; i++ {
-		bytes := int64(rand.Intn(10000))
-		failed := rand.Intn(10) == 0
+		select {
+		case <-ctx.Done():
+			srv.Logger.Log(fmt.Sprintf("worker=%d stopping early at iteration %d", id, i))
+			return
+		default:
+		}
+
+		bytes := int64(localRand.Intn(10000))
+		failed := localRand.Intn(10) == 0
 
 		srv.Metrics.AddRequest(bytes, failed)
 
 		srv.Logger.Log(fmt.Sprintf("worker=%d request=%d", id, i))
 
-		if rand.Intn(20) == 0 {
-			userID := rand.Intn(1000)
+		if localRand.Intn(20) == 0 {
+			userID := localRand.Intn(1000)
 			srv.UserDB.Add(userID, fmt.Sprintf("user-%d", userID))
 		}
 
-		time.Sleep(time.Millisecond)
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(time.Millisecond):
+		}
 	}
 }
 
@@ -123,21 +171,27 @@ func monitor(srv *Server, ctx context.Context) {
 			fmt.Println()
 
 		case <-ctx.Done():
+			fmt.Println("monitor shutting down")
 			return
 		}
 	}
 }
 
-func main() {
-	rand.Seed(time.Now().UnixNano())
+func runWorkers(srv *Server, ctx context.Context, workerCount int) {
+	var wg sync.WaitGroup
 
+	for i := 0; i < workerCount; i++ {
+		wg.Add(1)
+		go worker(i, srv, &wg, ctx)
+	}
+
+	wg.Wait()
+}
+
+func main() {
 	metrics := &Metrics{}
-	logger := &Logger{
-		Messages: make([]string, 0),
-	}
-	userDB := &UserDB{
-		Users: make(map[int]string),
-	}
+	logger := NewLogger(10000)
+	userDB := NewUserDB()
 
 	server := &Server{
 		Metrics: metrics,
@@ -149,18 +203,20 @@ func main() {
 
 	go monitor(server, ctx)
 
-	var wg sync.WaitGroup
-
-	for i := 0; i < 10; i++ {
-		wg.Add(1)
-		go worker(i, server, &wg)
-	}
-
-	wg.Wait()
+	runWorkers(server, ctx, 10)
 
 	cancel()
 
-	time.Sleep(100 * time.Millisecond)
+	done := make(chan struct{})
+	go func() {
+		time.Sleep(200 * time.Millisecond)
+		close(done)
+	}()
+
+	select {
+	case <-done:
+	case <-time.After(250 * time.Millisecond):
+	}
 
 	snap := server.Snapshot()
 
@@ -170,4 +226,9 @@ func main() {
 	fmt.Println("Bytes    :", snap.BytesSent)
 	fmt.Println("Logs     :", snap.LogCount)
 	fmt.Println("Users    :", snap.UserCount)
+
+	if snap.LogCount > 0 {
+		messages, _ := server.Logger.Snapshot()
+		fmt.Printf("Sample messages: %v\n", messages[len(messages)-5:])
+	}
 }
